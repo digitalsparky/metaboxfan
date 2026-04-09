@@ -25,6 +25,8 @@
 #define CPU_TEMP_OFFSET_DEFAULT  0x07
 #define GPU_TEMP_OFFSET_DEFAULT  0x0B
 
+#define FAN_MAX_RPM_DEFAULT  5500
+
 #define EC_SC 0x66
 #define EC_DATA 0x62
 #define IBF 1
@@ -37,8 +39,11 @@ static uint8_t fan_count;
 static uint8_t pwm_curr_value[3] = { -1, -1, -1 };
 static uint8_t fan_auto[3] =       {  1,  1,  1 };
 
+static struct delayed_work fan_keepalive_work;
+
 static uint cpu_temp_reg = CPU_TEMP_OFFSET_DEFAULT;
 static uint gpu_temp_reg = GPU_TEMP_OFFSET_DEFAULT;
+static uint fan_max_rpm  = FAN_MAX_RPM_DEFAULT;
 
 static const struct dmi_system_id clevo_dmi[] =
 {
@@ -110,14 +115,10 @@ static int fan_set_pwm(uint8_t value, uint8_t index)
 static int fan_auto_mode(uint8_t index)
 {
     if(fan_auto[index] == 0) {
-        int ret;
-        ret = ec_io_do(FAN_DUTY_CMD, index+1, 0);
-        if(ret != 0)
-            return ret;
-        mdelay(100);
-        ret = ec_io_do(FAN_DUTY_CMD, FAN_PORT_AUTO_MODE, index+1);
-        if(ret != 0)
-            return ret;
+        /* Do not send FAN_PORT_AUTO_MODE (0xFF) — on X56xWNx this corrupts
+         * the CPU fan EC state and prevents subsequent manual commands from
+         * working until the module is reloaded. Just reset our state; the EC
+         * hardware thermal algorithm resumes control automatically. */
         fan_auto[index] = 1;
         pwm_curr_value[index] = -1;
     }
@@ -129,6 +130,7 @@ static umode_t clevo_hwmon_is_visible(const void *data, enum hwmon_sensor_types 
     if(type == hwmon_fan) {
         switch (attr) {
         case hwmon_fan_input:
+        case hwmon_fan_max:
         case hwmon_fan_label:
             return S_IRUGO;
         default:
@@ -173,6 +175,10 @@ static int clevo_hwmon_read(struct device *dev, enum hwmon_sensor_types type, u3
         else if(channel == 2) {
             ec_read(GPU_FAN2_SPEED_OFFSET_0, &fan_data[0]);
             ec_read(GPU_FAN2_SPEED_OFFSET_1, &fan_data[1]);
+        }
+        if (attr == hwmon_fan_max) {
+            *val = fan_max_rpm;
+            return 0;
         }
         ec_ticks_per_rotation = (fan_data[0]<<8)|(fan_data[1]);
         if (ec_ticks_per_rotation == 0)
@@ -255,6 +261,18 @@ static int clevo_hwmon_write(struct device *dev, enum hwmon_sensor_types type, u
     return -EOPNOTSUPP;
 }
 
+/* Keepalive: some EC firmware times out manual fan control and reverts to auto.
+ * Re-send the current PWM every 2 seconds to prevent that. */
+static void fan_keepalive(struct work_struct *work)
+{
+    uint8_t i;
+    for (i = 0; i < fan_count; i++) {
+        if (fan_auto[i] == 0 && pwm_curr_value[i] != (uint8_t)-1)
+            ec_io_do(FAN_DUTY_CMD, i+1, pwm_curr_value[i]);
+    }
+    schedule_delayed_work(&fan_keepalive_work, HZ * 2);
+}
+
 static int clevo_pm_handler(struct notifier_block *nbp, unsigned long event_type, void *p)
 {
     switch (event_type) {
@@ -286,7 +304,7 @@ static const struct hwmon_ops clevo_hwmon_ops = {
 /* 1-fan board: 1 fan + 1 pwm + 1 temp */
 static const struct hwmon_channel_info *clevo_hwmon_info[] = {
     HWMON_CHANNEL_INFO(fan,
-        HWMON_F_LABEL | HWMON_F_INPUT),
+        HWMON_F_LABEL | HWMON_F_INPUT | HWMON_F_MAX),
     HWMON_CHANNEL_INFO(pwm,
         HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
     HWMON_CHANNEL_INFO(temp,
@@ -296,8 +314,8 @@ static const struct hwmon_channel_info *clevo_hwmon_info[] = {
 /* 2-fan board: 2 fans + 2 pwm + 2 temp */
 static const struct hwmon_channel_info *clevo_hwmon_info2[] = {
     HWMON_CHANNEL_INFO(fan,
-        HWMON_F_LABEL | HWMON_F_INPUT,
-        HWMON_F_LABEL | HWMON_F_INPUT),
+        HWMON_F_LABEL | HWMON_F_INPUT | HWMON_F_MAX,
+        HWMON_F_LABEL | HWMON_F_INPUT | HWMON_F_MAX),
     HWMON_CHANNEL_INFO(pwm,
         HWMON_PWM_INPUT | HWMON_PWM_ENABLE,
         HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
@@ -309,9 +327,9 @@ static const struct hwmon_channel_info *clevo_hwmon_info2[] = {
 /* 3-fan board: 3 fans + 3 pwm + 3 temp */
 static const struct hwmon_channel_info *clevo_hwmon_info3[] = {
     HWMON_CHANNEL_INFO(fan,
-        HWMON_F_LABEL | HWMON_F_INPUT,
-        HWMON_F_LABEL | HWMON_F_INPUT,
-        HWMON_F_LABEL | HWMON_F_INPUT),
+        HWMON_F_LABEL | HWMON_F_INPUT | HWMON_F_MAX,
+        HWMON_F_LABEL | HWMON_F_INPUT | HWMON_F_MAX,
+        HWMON_F_LABEL | HWMON_F_INPUT | HWMON_F_MAX),
     HWMON_CHANNEL_INFO(pwm,
         HWMON_PWM_INPUT | HWMON_PWM_ENABLE,
         HWMON_PWM_INPUT | HWMON_PWM_ENABLE,
@@ -453,7 +471,7 @@ static int __init clevo_platform_probe(struct platform_device *pdev)
     if(fan_count == 0)
         fan_count = get_fan_count();
     pr_info("assuming %d FAN(s) to control\n", fan_count);
-    pr_info("CPU temp EC reg: 0x%02x, GPU temp EC reg: 0x%02x\n", cpu_temp_reg, gpu_temp_reg);
+    pr_info("CPU temp EC reg: 0x%02x, GPU temp EC reg: 0x%02x, fan max RPM: %u\n", cpu_temp_reg, gpu_temp_reg, fan_max_rpm);
 
     if(fan_count == 1)
         hwmon_dev =
@@ -484,6 +502,9 @@ static int __init clevo_platform_probe(struct platform_device *pdev)
         device_create_file(&pdev->dev, &dev_attr_fan3_pwm_enable);
     }
 
+    INIT_DELAYED_WORK(&fan_keepalive_work, fan_keepalive);
+    schedule_delayed_work(&fan_keepalive_work, HZ * 2);
+
     return 0;
 }
 
@@ -512,6 +533,7 @@ if(strncmp(dmi_get_system_info(DMI_BOARD_VENDOR), "IT Channel Pty Ltd", 18) != 0
 static void __exit metaboxfan_exit(void)
 {
     uint8_t i;
+    cancel_delayed_work_sync(&fan_keepalive_work);
     for(i=0; i<fan_count;i++) {
         if(fan_auto[i] == 0) {
             fan_auto_mode(i);
@@ -538,5 +560,8 @@ module_param(force_match, int, 0600);
 MODULE_PARM_DESC(cpu_temp_reg, "EC register for CPU temperature (default 0xB0)");
 module_param(cpu_temp_reg, uint, 0644);
 
-MODULE_PARM_DESC(gpu_temp_reg, "EC register for GPU temperature (default 0xB2)");
+MODULE_PARM_DESC(gpu_temp_reg, "EC register for GPU temperature (default 0x0B)");
 module_param(gpu_temp_reg, uint, 0644);
+
+MODULE_PARM_DESC(fan_max_rpm, "Maximum fan RPM for speed percentage calculation (default 5500)");
+module_param(fan_max_rpm, uint, 0644);
