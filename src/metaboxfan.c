@@ -39,6 +39,7 @@ static const struct dmi_system_id clevo_dmi[] =
     { .matches = { DMI_MATCH(DMI_BOARD_NAME, "P170SM-A"), }, },
     { .matches = { DMI_MATCH(DMI_BOARD_NAME, "P65xHP"), }, },
     { .matches = { DMI_MATCH(DMI_BOARD_NAME, "L14xMU"), }, },
+    { .matches = { DMI_MATCH(DMI_BOARD_NAME, "X56xWNx"), }, },
     {}
 };
 MODULE_DEVICE_TABLE(dmi, clevo_dmi);
@@ -49,7 +50,7 @@ static uint8_t get_fan_count(void)
         dmi_match(DMI_BOARD_NAME, "W350SS"  ) || dmi_match(DMI_BOARD_NAME, "L14xMU")  )
         return 1;
         
-    else if( dmi_match(DMI_BOARD_NAME, "P170SM"))         //mainboards with 2 fans
+    else if( dmi_match(DMI_BOARD_NAME, "P170SM") || dmi_match(DMI_BOARD_NAME, "X56xWNx"))         //mainboards with 2 fans
         return 2;
     
     else if( dmi_match(DMI_BOARD_NAME, "XXXXXXXX") ||     //mainboards with 3 fans
@@ -319,9 +320,9 @@ static struct platform_device *clevo_platdvc;
 static int __init metaboxfan_init(void)
 {
     acpi_handle ec_handle;
-    
-    if(strncmp(dmi_get_system_info(DMI_BOARD_VENDOR), "IT Channel Pty Ltd", 18) != 0)
-        return -ENODEV;
+if(strncmp(dmi_get_system_info(DMI_BOARD_VENDOR), "IT Channel Pty Ltd", 18) != 0 &&
+   strncmp(dmi_get_system_info(DMI_BOARD_VENDOR), "Notebook", 8) != 0)
+    return -ENODEV;
     if (!dmi_first_match(clevo_dmi) && force_match == 0)
         return -ENODEV;
     
