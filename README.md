@@ -10,6 +10,7 @@ Name changed to prevent conflicts.
 ## Supported models
 ```bash
 L14xMU: supported and completely tested
+X56xWNx: supported (Metabox Prime-XR / X560WNS, 2 fans)
 ```
 * Theoretically supports all Metabox laptops but I have to add correct DMI_BOARD_NAME string and fan number to make module load without force_match parameter. Please open an issue "Add support for *model*" and attach the output file of *dmi_info_dump* script, then I'll add support (look "parameters" section for tests).
 
@@ -20,11 +21,20 @@ L14xMU: supported and completely tested
 * FAN Speed Reading
   - Exposed hwmon device for reading fan speed provided by EC
 
+* Temperature Reading
+  - CPU and GPU temperatures read from EC registers and exposed via hwmon
+  - EC register addresses configurable via module parameters (`cpu_temp_reg`, `gpu_temp_reg`)
+
 * Fan Speed Control
   - Exposed hwmon PWM interface to make every fan control software capable of controlling the fan speed
   - pwmX-enable possible values are <br>
   1 -> manual speed <br>
   2 -> default EC automatic speed
+
+* TUXEDO Control Center (TCC) compatible
+  - hwmon device registered as `tuxedo` for TCC fan API discovery
+  - Platform device registered as `tuxedo_fan_control` with `fanX_pwm` / `fanX_pwm_enable` sysfs attributes
+  - Fan and temperature labels use lowercase (`cpu fan`, `gpu fan 1`) matching TCC's label detection
 
 ## Parameters
 
